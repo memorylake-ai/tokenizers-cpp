@@ -77,6 +77,11 @@ class TokenizerError : public std::runtime_error {
  */
 class Tokenizer {
  public:
+  /*!
+   * \brief Borrowed string inputs only need to remain valid for the duration of the call.
+   *
+   * Factory functions parse their input blobs synchronously and do not retain the supplied views.
+   */
   /*! \brief virtual destructor */
   virtual ~Tokenizer() {}
 

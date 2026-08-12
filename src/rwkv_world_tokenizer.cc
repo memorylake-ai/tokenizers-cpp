@@ -88,12 +88,12 @@ class RWKVWorldTokenizer : public Tokenizer {
     // RWKV has no added-vocabulary layer. Common dispatch rejects any non-default ignore policy.
     (void)options;
     std::vector<int> ids;
-    size_t str_idx = 0;
+    std::string_view remaining = str;
 
-    while (str_idx < str.size()) {
-      auto [prefix_size, token_id] = _tree->find_longest_prefix(str.substr(str_idx));
+    while (!remaining.empty()) {
+      auto [prefix_size, token_id] = _tree->find_longest_prefix(remaining);
       ids.push_back(token_id);
-      str_idx += prefix_size;
+      remaining.remove_prefix(prefix_size);
     }
     return ids;
   }
