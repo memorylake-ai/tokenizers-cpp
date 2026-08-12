@@ -7,7 +7,7 @@
 
 namespace tokenizers {
 
-std::unique_ptr<Tokenizer> Tokenizer::FromBlobSentencePiece(const std::string& model_blob) {
+std::unique_ptr<Tokenizer> Tokenizer::FromBlobSentencePiece(std::string_view model_blob) {
   (void)model_blob;
   return nullptr;
 }

@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tokenizers {
@@ -60,8 +61,8 @@ enum class TokenizerErrorCode {
  */
 class TokenizerError : public std::runtime_error {
  public:
-  TokenizerError(TokenizerErrorCode code, const std::string& message)
-      : std::runtime_error(message), code_(code) {}
+  TokenizerError(TokenizerErrorCode code, std::string_view message)
+      : std::runtime_error(std::string(message)), code_(code) {}
 
   TokenizerErrorCode code() const noexcept { return code_; }
 
@@ -86,8 +87,8 @@ class Tokenizer {
    * \returns The encoded token ids.
    * \throws TokenizerError for invalid flags, unsupported policies, or backend failures.
    */
-  std::vector<int32_t> Encode(const std::string& text) const;
-  std::vector<int32_t> Encode(const std::string& text, const EncodeOptions& options) const;
+  std::vector<int32_t> Encode(std::string_view text) const;
+  std::vector<int32_t> Encode(std::string_view text, const EncodeOptions& options) const;
 
   /*!
    * \brief Encode a batch of texts into ids.
@@ -98,6 +99,9 @@ class Tokenizer {
    */
   std::vector<std::vector<int32_t>> EncodeBatch(const std::vector<std::string>& texts) const;
   std::vector<std::vector<int32_t>> EncodeBatch(const std::vector<std::string>& texts,
+                                                const EncodeOptions& options) const;
+  std::vector<std::vector<int32_t>> EncodeBatch(const std::vector<std::string_view>& texts) const;
+  std::vector<std::vector<int32_t>> EncodeBatch(const std::vector<std::string_view>& texts,
                                                 const EncodeOptions& options) const;
 
   /*!
@@ -132,7 +136,7 @@ class Tokenizer {
   /*!
    * \brief Convert the given token to its corresponding id if it exists. If not, return -1.
    */
-  virtual int32_t TokenToId(const std::string& token) = 0;
+  virtual int32_t TokenToId(std::string_view token) = 0;
 
   //---------------------------------------------------
   // Factory functions from byte-blobs
@@ -145,7 +149,7 @@ class Tokenizer {
    * \param json_blob The json blob.
    * \return The created tokenzier.
    */
-  static std::unique_ptr<Tokenizer> FromBlobJSON(const std::string& json_blob);
+  static std::unique_ptr<Tokenizer> FromBlobJSON(std::string_view json_blob);
   /*!
    * \brief Create BPE tokenizer
    *
@@ -154,23 +158,23 @@ class Tokenizer {
    * \param added_tokens The added tokens.
    * \return The created tokenizer.
    */
-  static std::unique_ptr<Tokenizer> FromBlobByteLevelBPE(const std::string& vocab_blob,
-                                                         const std::string& merges_blob,
-                                                         const std::string& added_tokens = "");
+  static std::unique_ptr<Tokenizer> FromBlobByteLevelBPE(std::string_view vocab_blob,
+                                                         std::string_view merges_blob,
+                                                         std::string_view added_tokens = {});
   /*!
    * \brief Create SentencePiece.
    *
    * \param model_blob The blob that contains vocabs.
    * \return The created tokenizer.
    */
-  static std::unique_ptr<Tokenizer> FromBlobSentencePiece(const std::string& model_blob);
+  static std::unique_ptr<Tokenizer> FromBlobSentencePiece(std::string_view model_blob);
   /*!
    * \brief Create RWKVWorldTokenizer.
    *
    * \param model_blob The blob that contains vocabs.
    * \return The created tokenizer.
    */
-  static std::unique_ptr<Tokenizer> FromBlobRWKVWorld(const std::string& model_blob);
+  static std::unique_ptr<Tokenizer> FromBlobRWKVWorld(std::string_view model_blob);
 
  protected:
   /*!
@@ -178,7 +182,7 @@ class Tokenizer {
    *
    * Implementations may assume the flags are known and supported by the backend.
    */
-  virtual std::vector<int32_t> EncodeImpl(const std::string& text,
+  virtual std::vector<int32_t> EncodeImpl(std::string_view text,
                                           const EncodeOptions& options) const = 0;
 
   /*!
@@ -188,6 +192,8 @@ class Tokenizer {
    */
   virtual std::vector<std::vector<int32_t>> EncodeBatchImpl(const std::vector<std::string>& texts,
                                                             const EncodeOptions& options) const;
+  virtual std::vector<std::vector<int32_t>> EncodeBatchImpl(
+      const std::vector<std::string_view>& texts, const EncodeOptions& options) const;
 
   /*! \brief Whether this backend implements non-default added-token ignore flags. */
   virtual bool SupportsEncodeFlags() const noexcept { return false; }

@@ -12,17 +12,17 @@ namespace tokenizers {
 
 class SentencePieceTokenizer : public Tokenizer {
  public:
-  explicit SentencePieceTokenizer(const std::string& model_blob) {
-    sentence_piece_.LoadFromSerializedProto(model_blob);
+  explicit SentencePieceTokenizer(std::string_view model_blob) {
+    sentence_piece_.LoadFromSerializedProto(
+        absl::string_view(model_blob.data(), model_blob.size()));
   }
 
-  std::vector<int32_t> EncodeImpl(const std::string& text,
-                                  const EncodeOptions& options) const final {
+  std::vector<int32_t> EncodeImpl(std::string_view text, const EncodeOptions& options) const final {
     // SentencePiece has no equivalent post-processor setting. Common dispatch rejects any
     // non-default added-token policy before this backend is entered.
     (void)options;
     std::vector<int32_t> tokens;
-    sentence_piece_.Encode(text, &tokens).IgnoreError();
+    sentence_piece_.Encode(absl::string_view(text.data(), text.size()), &tokens).IgnoreError();
     return tokens;
   }
 
@@ -40,14 +40,16 @@ class SentencePieceTokenizer : public Tokenizer {
 
   std::string IdToToken(int32_t id) final { return sentence_piece_.IdToPiece(id); }
 
-  int32_t TokenToId(const std::string& token) final { return sentence_piece_.PieceToId(token); }
+  int32_t TokenToId(std::string_view token) final {
+    return sentence_piece_.PieceToId(absl::string_view(token.data(), token.size()));
+  }
 
  private:
   // the tokenizer
   sentencepiece::SentencePieceProcessor sentence_piece_;
 };
 
-std::unique_ptr<Tokenizer> Tokenizer::FromBlobSentencePiece(const std::string& model_blob) {
+std::unique_ptr<Tokenizer> Tokenizer::FromBlobSentencePiece(std::string_view model_blob) {
   return std::make_unique<SentencePieceTokenizer>(model_blob);
 }
 

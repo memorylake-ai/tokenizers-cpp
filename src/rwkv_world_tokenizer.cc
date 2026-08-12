@@ -9,6 +9,7 @@
 
 #include <fstream>
 #include <msgpack.hpp>
+#include <string_view>
 
 namespace tokenizers {
 
@@ -23,8 +24,8 @@ struct TrieTree {
     }
   }
 
-  std::pair<std::string, int> find_longest_prefix(const std::string& str) const {
-    std::string prefix;
+  std::pair<size_t, int> find_longest_prefix(std::string_view str) const {
+    size_t prefix_size = 0;
     int token_id = -1;
     const TrieTree* node = this;
     for (size_t i = 0; i < str.size(); ++i) {
@@ -35,21 +36,21 @@ struct TrieTree {
       node = it->second.get();
       RV_CHECK(node != nullptr);
       if (node->token_id.has_value()) {
-        prefix = node->word;
+        prefix_size = node->word.size();
         token_id = node->token_id.value();
       }
     }
-    RV_CHECK(!prefix.empty());
+    RV_CHECK(prefix_size != 0);
     RV_CHECK(token_id != -1);
-    return {prefix, token_id};
+    return {prefix_size, token_id};
   }
 
  private:
   TrieTree() = default;
-  void add_word(const std::string& word, int token_id) { return _add_word(word, token_id, 0); }
-  void _add_word(const std::string& word, int token_id, size_t idx) {
+  void add_word(std::string_view word, int token_id) { return _add_word(word, token_id, 0); }
+  void _add_word(std::string_view word, int token_id, size_t idx) {
     if (idx == word.size()) {
-      this->word = word;
+      this->word.assign(word.data(), word.size());
       this->token_id = token_id;
       return;
     }
@@ -63,9 +64,9 @@ struct TrieTree {
 
 class RWKVWorldTokenizer : public Tokenizer {
  public:
-  explicit RWKVWorldTokenizer(const std::string& path) {
+  explicit RWKVWorldTokenizer(std::string_view path) {
     std::ifstream infile;
-    infile.open(path, std::ios::binary | std::ios::in);
+    infile.open(std::string(path), std::ios::binary | std::ios::in);
     infile.seekg(0, std::ios::end);
     int64_t length = infile.tellg();
     infile.seekg(0, std::ios::beg);
@@ -83,17 +84,16 @@ class RWKVWorldTokenizer : public Tokenizer {
     _tree = std::make_unique<TrieTree>(_word2idx);
   }
 
-  std::vector<int32_t> EncodeImpl(const std::string& str,
-                                  const EncodeOptions& options) const final {
+  std::vector<int32_t> EncodeImpl(std::string_view str, const EncodeOptions& options) const final {
     // RWKV has no added-vocabulary layer. Common dispatch rejects any non-default ignore policy.
     (void)options;
     std::vector<int> ids;
     size_t str_idx = 0;
 
     while (str_idx < str.size()) {
-      auto [prefix, token_id] = _tree->find_longest_prefix(str.substr(str_idx));
+      auto [prefix_size, token_id] = _tree->find_longest_prefix(str.substr(str_idx));
       ids.push_back(token_id);
-      str_idx += prefix.size();
+      str_idx += prefix_size;
     }
     return ids;
   }
@@ -122,9 +122,11 @@ class RWKVWorldTokenizer : public Tokenizer {
     }
   }
 
-  int32_t TokenToId(const std::string& token) final {
+  int32_t TokenToId(std::string_view token) final {
     RV_CHECK(_word2idx.size() > 0);
-    auto it = _word2idx.find(token);
+    // C++17 unordered_map has no heterogeneous lookup, so only this backend-local lookup needs an
+    // owning key. The public API and all other backends still consume the caller's view directly.
+    auto it = _word2idx.find(std::string(token));
     if (it == _word2idx.end()) {
       return -1;
     } else {
@@ -139,7 +141,7 @@ class RWKVWorldTokenizer : public Tokenizer {
   std::unique_ptr<TrieTree> _tree;
 };
 
-std::unique_ptr<Tokenizer> Tokenizer::FromBlobRWKVWorld(const std::string& model_blob) {
+std::unique_ptr<Tokenizer> Tokenizer::FromBlobRWKVWorld(std::string_view model_blob) {
   return std::make_unique<RWKVWorldTokenizer>(model_blob);
 }
 

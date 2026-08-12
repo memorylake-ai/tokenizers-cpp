@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -208,8 +209,8 @@ void TestFlagSemantics() {
               "post-processor and ignore policy are orthogonal");
 
   ExpectEqual(tokenizer->Encode("", ignore_added), std::vector<int32_t>{}, "empty single input");
-  ExpectEqual(tokenizer->EncodeBatch({}, ignore_added), std::vector<std::vector<int32_t>>{},
-              "empty batch");
+  ExpectEqual(tokenizer->EncodeBatch(std::vector<std::string_view>{}, ignore_added),
+              std::vector<std::vector<int32_t>>{}, "empty batch");
 }
 
 void TestBatchParity() {
@@ -224,7 +225,64 @@ void TestBatchParity() {
       expected.push_back(tokenizer->Encode(text, options));
     }
     ExpectEqual(tokenizer->EncodeBatch(texts, options), expected, "batch/single parity");
+
+    std::vector<std::string_view> text_views;
+    text_views.reserve(texts.size());
+    for (const std::string& text : texts) {
+      text_views.push_back(text);
+    }
+    ExpectEqual(tokenizer->EncodeBatch(text_views, options), expected, "view batch/single parity");
   }
+}
+
+void TestBorrowedInputsAndExactLengths() {
+  // The factory must parse exactly the selected bytes rather than requiring a NUL terminator or
+  // reading the padding on either side of the view.
+  std::string padded_json = "x";
+  padded_json += kTokenizerJson;
+  padded_json += "y";
+  const std::string_view json_view(padded_json.data() + 1, padded_json.size() - 2);
+  std::unique_ptr<Tokenizer> tokenizer = Tokenizer::FromBlobJSON(json_view);
+
+  const std::string owned_text = "<added>";
+  ExpectEqual(tokenizer->Encode(owned_text), std::vector<int32_t>{12}, "owning string input");
+  ExpectEqual(tokenizer->Encode("<added>"), std::vector<int32_t>{12}, "literal input");
+
+  const std::string padded_text = "x<added>y";
+  const std::string_view text_view(padded_text.data() + 1, padded_text.size() - 2);
+  ExpectEqual(tokenizer->Encode(text_view), std::vector<int32_t>{12},
+              "non-NUL-terminated input view");
+  ExpectEqual(tokenizer->TokenToId(text_view), 12, "borrowed token lookup");
+  ExpectEqual(tokenizer->Encode(std::string_view{}), std::vector<int32_t>{},
+              "default-constructed empty view");
+
+  const std::vector<std::string> owning_batch = {"<special>", "", "<added>"};
+  const std::vector<std::string_view> view_batch = {
+      std::string_view(padded_text.data() + 1, padded_text.size() - 2),
+      std::string_view{},
+      std::string_view(owned_text),
+  };
+  const std::vector<std::vector<int32_t>> view_expected = {{12}, {}, {12}};
+  ExpectEqual(tokenizer->EncodeBatch(view_batch), view_expected, "borrowed batch input");
+  ExpectEqual(tokenizer->EncodeBatch(owning_batch),
+              std::vector<std::vector<int32_t>>{{11}, {}, {12}}, "owning batch input");
+
+  // A trailing embedded NUL is invalid JSON. Rejection proves that the factory forwarded the exact
+  // length instead of treating the view as a C string and silently parsing only the prefix.
+  std::string json_with_nul(kTokenizerJson);
+  json_with_nul.push_back('\0');
+  ExpectTokenizerError(
+      [&] { static_cast<void>(Tokenizer::FromBlobJSON(std::string_view(json_with_nul))); },
+      TokenizerErrorCode::kInvalidArgument, "embedded NUL reaches tokenizer parser");
+  ExpectTokenizerError([] { static_cast<void>(Tokenizer::FromBlobJSON(std::string_view{})); },
+                       TokenizerErrorCode::kInvalidArgument, "empty tokenizer JSON view");
+
+  // TokenizerError must own its message even though its constructor borrows a view.
+  std::string message = "borrowed error message";
+  const TokenizerError error(TokenizerErrorCode::kInternal, message);
+  message.assign("changed");
+  ExpectEqual(std::string(error.what()), std::string("borrowed error message"),
+              "tokenizer error owns message");
 }
 
 void TestErrorsAndStateIsolation() {
@@ -249,28 +307,35 @@ void TestErrorsAndStateIsolation() {
   std::unique_ptr<Tokenizer> byte_bpe =
       Tokenizer::FromBlobByteLevelBPE(R"({"[UNK]": 0, "a": 1})", "");
   ExpectEqual(byte_bpe->Encode("a"), std::vector<int32_t>{1}, "default byte BPE encoding");
-  ExpectEqual(byte_bpe->EncodeBatch({"a", "a"}), std::vector<std::vector<int32_t>>{{1}, {1}},
-              "default byte BPE batch encoding");
+  ExpectEqual(byte_bpe->EncodeBatch(std::vector<std::string_view>{"a", "a"}),
+              std::vector<std::vector<int32_t>>{{1}, {1}}, "default byte BPE batch encoding");
   ExpectTokenizerError(
       [&] { static_cast<void>(byte_bpe->Encode("a", Options(EncodeFlags::kIgnoreSpecialTokens))); },
       TokenizerErrorCode::kUnsupportedOperation, "non-JSON backend rejects ignore flags");
   ExpectTokenizerError(
       [&] {
-        static_cast<void>(byte_bpe->EncodeBatch({"a"}, Options(EncodeFlags::kIgnoreAddedTokens)));
+        static_cast<void>(byte_bpe->EncodeBatch(std::vector<std::string_view>{"a"},
+                                                Options(EncodeFlags::kIgnoreAddedTokens)));
       },
       TokenizerErrorCode::kUnsupportedOperation, "non-JSON backend rejects batch ignore flags");
 
   RwkvModelFile rwkv_model;
-  std::unique_ptr<Tokenizer> rwkv = Tokenizer::FromBlobRWKVWorld(rwkv_model.path().string());
-  ExpectEqual(rwkv->Encode("ab"), std::vector<int32_t>{0, 1}, "default RWKV encoding");
-  ExpectEqual(rwkv->EncodeBatch({"ab", "a"}), std::vector<std::vector<int32_t>>{{0, 1}, {0}},
-              "default RWKV batch encoding");
+  const std::string rwkv_path = rwkv_model.path().string();
+  const std::string padded_path = "x" + rwkv_path + "y";
+  std::unique_ptr<Tokenizer> rwkv = Tokenizer::FromBlobRWKVWorld(
+      std::string_view(padded_path.data() + 1, padded_path.size() - 2));
+  const std::string padded_rwkv_text = "xaby";
+  ExpectEqual(rwkv->Encode(std::string_view(padded_rwkv_text.data() + 1, 2)),
+              std::vector<int32_t>{0, 1}, "borrowed RWKV encoding");
+  ExpectEqual(rwkv->EncodeBatch(std::vector<std::string_view>{"ab", "a"}),
+              std::vector<std::vector<int32_t>>{{0, 1}, {0}}, "default RWKV batch encoding");
   ExpectTokenizerError(
       [&] { static_cast<void>(rwkv->Encode("a", Options(EncodeFlags::kIgnoreSpecialTokens))); },
       TokenizerErrorCode::kUnsupportedOperation, "RWKV rejects ignore-special flag");
   ExpectTokenizerError(
       [&] {
-        static_cast<void>(rwkv->EncodeBatch({"a"}, Options(EncodeFlags::kIgnoreAddedTokens)));
+        static_cast<void>(rwkv->EncodeBatch(std::vector<std::string_view>{"a"},
+                                            Options(EncodeFlags::kIgnoreAddedTokens)));
       },
       TokenizerErrorCode::kUnsupportedOperation, "RWKV rejects batch ignore-added flag");
 }
@@ -297,7 +362,8 @@ void TestConcurrentPolicies() {
         ExpectEqual(shared_tokenizer->Encode("<special><added>", options), expected,
                     "concurrent single encode");
         ExpectEqual(
-            shared_tokenizer->EncodeBatch({"<special><added>", "<special><added>"}, options),
+            shared_tokenizer->EncodeBatch(
+                std::vector<std::string_view>{"<special><added>", "<special><added>"}, options),
             std::vector<std::vector<int32_t>>{expected, expected}, "concurrent batch encode");
       }
     }));
@@ -317,6 +383,7 @@ int main() {
   try {
     TestFlagSemantics();
     TestBatchParity();
+    TestBorrowedInputsAndExactLengths();
     TestErrorsAndStateIsolation();
     TestConcurrentPolicies();
   } catch (const std::exception& error) {

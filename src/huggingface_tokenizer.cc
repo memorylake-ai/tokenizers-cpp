@@ -145,8 +145,7 @@ class HFTokenizer : public Tokenizer {
     }
   }
 
-  std::vector<int32_t> EncodeImpl(const std::string& text,
-                                  const EncodeOptions& options) const final {
+  std::vector<int32_t> EncodeImpl(std::string_view text, const EncodeOptions& options) const final {
     EncodeResults results(1);
     ErrorMessage error;
     const TokenizerStatus status = tokenizers_encode(
@@ -158,6 +157,52 @@ class HFTokenizer : public Tokenizer {
 
   std::vector<std::vector<int32_t>> EncodeBatchImpl(const std::vector<std::string>& texts,
                                                     const EncodeOptions& options) const final {
+    return EncodeBatchImplCommon(texts, options);
+  }
+
+  std::vector<std::vector<int32_t>> EncodeBatchImpl(const std::vector<std::string_view>& texts,
+                                                    const EncodeOptions& options) const final {
+    return EncodeBatchImplCommon(texts, options);
+  }
+
+  std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) final {
+    tokenizers_decode(handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
+                      static_cast<int>(skip_special_tokens));
+    const char* data;
+    size_t len;
+    tokenizers_get_decode_str(handle_, &data, &len);
+    return std::string(data, len);
+  }
+
+  std::string Decode(const std::vector<int32_t>& ids) final { return Decode(ids, false); }
+
+  size_t GetVocabSize() final {
+    size_t size;
+    tokenizers_get_vocab_size(handle_, &size);
+    assert(size > 0);
+    return size;
+  }
+
+  std::string IdToToken(int32_t id) final {
+    const char* data;
+    size_t len;
+    tokenizers_id_to_token(handle_, static_cast<uint32_t>(id), &data, &len);
+    return std::string(data, len);
+  }
+
+  int32_t TokenToId(std::string_view token) final {
+    int32_t id;
+    tokenizers_token_to_id(handle_, token.data(), token.length(), &id);
+    return id;
+  }
+
+ protected:
+  bool SupportsEncodeFlags() const noexcept final { return supports_encode_flags_; }
+
+ private:
+  template <typename Texts>
+  std::vector<std::vector<int32_t>> EncodeBatchImplCommon(const Texts& texts,
+                                                          const EncodeOptions& options) const {
     if (texts.empty()) {
       return {};
     }
@@ -186,47 +231,11 @@ class HFTokenizer : public Tokenizer {
     }
     return converted;
   }
-
-  std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) final {
-    tokenizers_decode(handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
-                      static_cast<int>(skip_special_tokens));
-    const char* data;
-    size_t len;
-    tokenizers_get_decode_str(handle_, &data, &len);
-    return std::string(data, len);
-  }
-
-  std::string Decode(const std::vector<int32_t>& ids) final { return Decode(ids, false); }
-
-  size_t GetVocabSize() final {
-    size_t size;
-    tokenizers_get_vocab_size(handle_, &size);
-    assert(size > 0);
-    return size;
-  }
-
-  std::string IdToToken(int32_t id) final {
-    const char* data;
-    size_t len;
-    tokenizers_id_to_token(handle_, static_cast<uint32_t>(id), &data, &len);
-    return std::string(data, len);
-  }
-
-  int32_t TokenToId(const std::string& token) final {
-    int32_t id;
-    tokenizers_token_to_id(handle_, token.data(), token.length(), &id);
-    return id;
-  }
-
- protected:
-  bool SupportsEncodeFlags() const noexcept final { return supports_encode_flags_; }
-
- private:
   TokenizerHandle handle_{nullptr};
   bool supports_encode_flags_;
 };
 
-std::unique_ptr<Tokenizer> Tokenizer::FromBlobJSON(const std::string& json) {
+std::unique_ptr<Tokenizer> Tokenizer::FromBlobJSON(std::string_view json) {
   TokenizerHandle handle = nullptr;
   ErrorMessage error;
   const TokenizerStatus status =
@@ -242,9 +251,9 @@ std::unique_ptr<Tokenizer> Tokenizer::FromBlobJSON(const std::string& json) {
   return tokenizer;
 }
 
-std::unique_ptr<Tokenizer> Tokenizer::FromBlobByteLevelBPE(const std::string& vocab,
-                                                           const std::string& merges,
-                                                           const std::string& added_tokens) {
+std::unique_ptr<Tokenizer> Tokenizer::FromBlobByteLevelBPE(std::string_view vocab,
+                                                           std::string_view merges,
+                                                           std::string_view added_tokens) {
   TokenizerHandle handle = nullptr;
   ErrorMessage error;
   const TokenizerStatus status = byte_level_bpe_tokenizers_new_from_str(

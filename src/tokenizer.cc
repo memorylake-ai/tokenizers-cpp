@@ -25,12 +25,11 @@ void ValidateEncodeOptions(const EncodeOptions& options, bool supports_encode_fl
 
 }  // namespace
 
-std::vector<int32_t> Tokenizer::Encode(const std::string& text) const {
+std::vector<int32_t> Tokenizer::Encode(std::string_view text) const {
   return Encode(text, EncodeOptions{});
 }
 
-std::vector<int32_t> Tokenizer::Encode(const std::string& text,
-                                       const EncodeOptions& options) const {
+std::vector<int32_t> Tokenizer::Encode(std::string_view text, const EncodeOptions& options) const {
   ValidateEncodeOptions(options, SupportsEncodeFlags());
   return EncodeImpl(text, options);
 }
@@ -46,6 +45,17 @@ std::vector<std::vector<int32_t>> Tokenizer::EncodeBatch(const std::vector<std::
   return EncodeBatchImpl(texts, options);
 }
 
+std::vector<std::vector<int32_t>> Tokenizer::EncodeBatch(
+    const std::vector<std::string_view>& texts) const {
+  return EncodeBatch(texts, EncodeOptions{});
+}
+
+std::vector<std::vector<int32_t>> Tokenizer::EncodeBatch(const std::vector<std::string_view>& texts,
+                                                         const EncodeOptions& options) const {
+  ValidateEncodeOptions(options, SupportsEncodeFlags());
+  return EncodeBatchImpl(texts, options);
+}
+
 std::vector<std::vector<int32_t>> Tokenizer::EncodeBatchImpl(const std::vector<std::string>& texts,
                                                              const EncodeOptions& options) const {
   // Backends without a native batch implementation still receive the exact same per-call
@@ -53,6 +63,17 @@ std::vector<std::vector<int32_t>> Tokenizer::EncodeBatchImpl(const std::vector<s
   std::vector<std::vector<int32_t>> result;
   result.reserve(texts.size());
   for (const auto& text : texts) {
+    result.push_back(EncodeImpl(text, options));
+  }
+  return result;
+}
+
+std::vector<std::vector<int32_t>> Tokenizer::EncodeBatchImpl(
+    const std::vector<std::string_view>& texts, const EncodeOptions& options) const {
+  // A view batch has the same fallback semantics without materializing any input text.
+  std::vector<std::vector<int32_t>> result;
+  result.reserve(texts.size());
+  for (const auto text : texts) {
     result.push_back(EncodeImpl(text, options));
   }
   return result;
