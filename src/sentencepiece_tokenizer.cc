@@ -26,21 +26,21 @@ class SentencePieceTokenizer : public Tokenizer {
     return tokens;
   }
 
-  std::string Decode(const std::vector<int32_t>& ids) final {
+  std::string Decode(const std::vector<int32_t>& ids, bool /*skip_special_tokens*/) const final {
     std::string text;
     sentence_piece_.Decode(ids, &text).IgnoreError();
     return text;
   }
 
-  size_t GetVocabSize() final {
+  size_t GetVocabSize() const final {
     auto size = sentence_piece_.GetPieceSize();
     assert(size > 0);
     return size;
   }
 
-  std::string IdToToken(int32_t id) final { return sentence_piece_.IdToPiece(id); }
+  std::string IdToToken(int32_t id) const final { return sentence_piece_.IdToPiece(id); }
 
-  int32_t TokenToId(std::string_view token) final {
+  int32_t TokenToId(std::string_view token) const final {
     return sentence_piece_.PieceToId(absl::string_view(token.data(), token.size()));
   }
 

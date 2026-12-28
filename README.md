@@ -76,15 +76,17 @@ supported by `FromBlobJSON` tokenizers for both `Encode` and `EncodeBatch`. Othe
 `TokenizerError` with `TokenizerErrorCode::kUnsupportedOperation` when a non-default ignore flag is
 requested.
 
-### Concurrent decoding
+### Sharing a tokenizer
 
-Hugging Face tokenizers support concurrent calls to both `Decode` overloads, `Encode` and
-`EncodeBatch` on one instance. Each decode returns its own string. Keep the tokenizer alive
-until all calls return.
+Threads can call `Encode`, `EncodeBatch`, `Decode`, `IdToToken`, `TokenToId` and `GetVocabSize`
+on the same `const Tokenizer&`. Keep the tokenizer alive until all calls return. Each result
+remains valid independently of the tokenizer and subsequent calls.
 
-C clients can use `tokenizers_decode_owned` and release each result with
-`tokenizers_free_decode_result`. The legacy `tokenizers_decode` / `tokenizers_get_decode_str`
-pair still returns borrowed data and requires serialization through the final copy.
+Version 0.2 removes the borrowed text API. Rebuild C and C++ clients with the new headers.
+C callers use `tokenizers_decode_owned` and `tokenizers_id_to_token_owned` with a separate
+`TokenizerTextResult` and `TokenizerErrorMessage` for each call. Release each successful
+result with `tokenizers_free_text_result` and each error with `tokenizers_free_error_message`.
+A missing token ID returns an empty result.
 
 ### Extra Details
 

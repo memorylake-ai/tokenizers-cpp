@@ -63,25 +63,25 @@ void CheckStatus(TokenizerStatus status, const ErrorMessage& error) {
 }
 
 // Release the Rust string even if constructing the C++ result throws.
-class DecodeResult {
+class TextResult {
  public:
-  DecodeResult() = default;
-  DecodeResult(const DecodeResult&) = delete;
-  DecodeResult& operator=(const DecodeResult&) = delete;
+  TextResult() = default;
+  TextResult(const TextResult&) = delete;
+  TextResult& operator=(const TextResult&) = delete;
 
-  ~DecodeResult() {
+  ~TextResult() {
     if (result_.data != nullptr) {
-      tokenizers_free_decode_result(&result_);
+      tokenizers_free_text_result(&result_);
     }
   }
 
-  TokenizerDecodeResult* out() { return &result_; }
+  TokenizerTextResult* out() { return &result_; }
   std::string str() const {
     return result_.len == 0 ? std::string{} : std::string(result_.data, result_.len);
   }
 
  private:
-  TokenizerDecodeResult result_{};
+  TokenizerTextResult result_{};
 };
 
 // Owns every token-id buffer returned for one C ABI call, including partial results if a future
@@ -145,30 +145,17 @@ class HandleOwner {
 }  // namespace
 
 /*!
- * \brief C++ owner for one Rust tokenizer handle.
- *
- * Encode, EncodeBatch and Decode borrow the model immutably and own their results per call.
- * IdToToken still uses a borrowed scratch string and requires external serialization.
+ * \brief C++ owner for one immutable Rust tokenizer. Each call owns its output buffers.
  */
 class HFTokenizer : public Tokenizer {
  public:
   HFTokenizer(TokenizerHandle handle, bool supports_encode_flags)
-      : handle_(handle), supports_encode_flags_(supports_encode_flags) {
-#ifdef COMPILE_WASM_RUNTIME
-    setenv("TOKENIZERS_PARALLELISM", "false", true);
-#endif
-  }
+      : handle_(handle), supports_encode_flags_(supports_encode_flags) {}
 
   HFTokenizer(const HFTokenizer&) = delete;
-  HFTokenizer(HFTokenizer&& other) noexcept
-      : handle_(std::exchange(other.handle_, nullptr)),
-        supports_encode_flags_(other.supports_encode_flags_) {}
+  HFTokenizer& operator=(const HFTokenizer&) = delete;
 
-  ~HFTokenizer() {
-    if (handle_ != nullptr) {
-      tokenizers_free(handle_);
-    }
-  }
+  ~HFTokenizer() override { tokenizers_free(handle_); }
 
   std::vector<int32_t> EncodeImpl(std::string_view text, const EncodeOptions& options) const final {
     EncodeResults results(1);
@@ -190,8 +177,8 @@ class HFTokenizer : public Tokenizer {
     return EncodeBatchImplCommon(texts, options);
   }
 
-  std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) final {
-    DecodeResult text;
+  std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) const final {
+    TextResult text;
     ErrorMessage error;
     const TokenizerStatus status =
         tokenizers_decode_owned(handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
@@ -200,23 +187,23 @@ class HFTokenizer : public Tokenizer {
     return text.str();
   }
 
-  std::string Decode(const std::vector<int32_t>& ids) final { return Decode(ids, false); }
-
-  size_t GetVocabSize() final {
+  size_t GetVocabSize() const final {
     size_t size;
     tokenizers_get_vocab_size(handle_, &size);
     assert(size > 0);
     return size;
   }
 
-  std::string IdToToken(int32_t id) final {
-    const char* data;
-    size_t len;
-    tokenizers_id_to_token(handle_, static_cast<uint32_t>(id), &data, &len);
-    return std::string(data, len);
+  std::string IdToToken(int32_t id) const final {
+    TextResult text;
+    ErrorMessage error;
+    const TokenizerStatus status =
+        tokenizers_id_to_token_owned(handle_, static_cast<uint32_t>(id), text.out(), error.out());
+    CheckStatus(status, error);
+    return text.str();
   }
 
-  int32_t TokenToId(std::string_view token) final {
+  int32_t TokenToId(std::string_view token) const final {
     int32_t id;
     tokenizers_token_to_id(handle_, token.data(), token.length(), &id);
     return id;
@@ -257,8 +244,8 @@ class HFTokenizer : public Tokenizer {
     }
     return converted;
   }
-  TokenizerHandle handle_{nullptr};
-  bool supports_encode_flags_;
+  const TokenizerHandle handle_;
+  const bool supports_encode_flags_;
 };
 
 std::unique_ptr<Tokenizer> Tokenizer::FromBlobJSON(std::string_view json) {

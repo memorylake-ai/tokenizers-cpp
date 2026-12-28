@@ -14,7 +14,13 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-typedef void* TokenizerHandle;
+/*!
+ * \brief Immutable tokenizer shared by all reads, including concurrent calls.
+ *
+ * Use separate output and error storage per call. Keep the handle alive until all calls
+ * return. Results own their buffers independently of the handle and of each other.
+ */
+typedef const struct TokenizerWrapper* TokenizerHandle;
 
 /*! \brief Status returned by failable tokenizer C API calls. */
 typedef enum {
@@ -39,12 +45,17 @@ typedef struct {
   size_t len;
 } TokenizerEncodeResult;
 
-/*! \brief Rust-owned UTF-8 bytes. Use len for the text and leave capacity unchanged for release. */
+/*!
+ * \brief Rust-owned UTF-8 bytes returned by decoding or token lookup.
+ *
+ * Empty results have null data and zero length. Read exactly len bytes, then pass the
+ * unchanged result to tokenizers_free_text_result. The bytes need not be NUL-terminated.
+ */
 typedef struct {
   char* data;
   size_t len;
   size_t capacity;
-} TokenizerDecodeResult;
+} TokenizerTextResult;
 
 /*! \brief Rust-owned error text returned when a failable call does not succeed. */
 typedef struct {
@@ -90,32 +101,19 @@ void tokenizers_free_encode_results(TokenizerEncodeResult* results, size_t num_s
 
 void tokenizers_free_error_message(TokenizerErrorMessage* error);
 
-/*!
- * \brief Decode into an independent result, safe to call concurrently on a shared handle.
- *
- * Each call needs separate output storage. The text remains valid across later calls and even
- * after the handle is freed. Release it with tokenizers_free_decode_result. An empty result has
- * null data and zero length. On failure, release out_error with tokenizers_free_error_message.
- * Keep the handle alive until all calls have returned.
- */
+/*! \brief Decode IDs into an independent string. */
 TokenizerStatus tokenizers_decode_owned(TokenizerHandle handle, const uint32_t* ids, size_t len,
-                                        int skip_special_tokens, TokenizerDecodeResult* out_result,
+                                        int skip_special_tokens, TokenizerTextResult* out_result,
                                         TokenizerErrorMessage* out_error);
 
-void tokenizers_free_decode_result(TokenizerDecodeResult* result);
+/*! \brief Look up a token's literal text. An unknown ID succeeds with an empty result. */
+TokenizerStatus tokenizers_id_to_token_owned(TokenizerHandle handle, uint32_t id,
+                                             TokenizerTextResult* out_result,
+                                             TokenizerErrorMessage* out_error);
 
-/*!
- * \brief Legacy borrowed-result API. Serialize the entire decode/get/copy sequence on the handle.
- * New callers should use tokenizers_decode_owned instead.
- */
-void tokenizers_decode(TokenizerHandle handle, const uint32_t* data, size_t len,
-                       int skip_special_token);
-
-void tokenizers_get_decode_str(TokenizerHandle handle, const char** data, size_t* len);
+void tokenizers_free_text_result(TokenizerTextResult* result);
 
 void tokenizers_get_vocab_size(TokenizerHandle handle, size_t* size);
-
-void tokenizers_id_to_token(TokenizerHandle handle, uint32_t id, const char** data, size_t* len);
 
 // tokenizers_token_to_id stores -1 to *id if the token is not in the vocab
 void tokenizers_token_to_id(TokenizerHandle handle, const char* token, size_t len, int32_t* id);
