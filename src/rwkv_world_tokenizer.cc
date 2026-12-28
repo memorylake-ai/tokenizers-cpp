@@ -98,7 +98,7 @@ class RWKVWorldTokenizer : public Tokenizer {
     return ids;
   }
 
-  std::string Decode(const std::vector<int32_t>& ids) final {
+  std::string Decode(const std::vector<int32_t>& ids, bool /*skip_special_tokens*/) const final {
     std::string str;
     for (auto id : ids) {
       str += IdToToken(id);
@@ -106,13 +106,13 @@ class RWKVWorldTokenizer : public Tokenizer {
     return str;
   }
 
-  size_t GetVocabSize() final {
+  size_t GetVocabSize() const final {
     auto size = _idx2word.size();
     RV_CHECK(size > 0);
     return size;
   }
 
-  virtual std::string IdToToken(int32_t token_id) final {
+  std::string IdToToken(int32_t token_id) const final {
     RV_CHECK(_idx2word.size() > 0);
     auto it = _idx2word.find(token_id);
     if (it == _idx2word.end()) {
@@ -122,7 +122,7 @@ class RWKVWorldTokenizer : public Tokenizer {
     }
   }
 
-  int32_t TokenToId(std::string_view token) final {
+  int32_t TokenToId(std::string_view token) const final {
     RV_CHECK(_word2idx.size() > 0);
     // C++17 unordered_map has no heterogeneous lookup, so only this backend-local lookup needs an
     // owning key. The public API and all other backends still consume the caller's view directly.

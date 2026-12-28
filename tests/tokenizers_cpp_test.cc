@@ -308,6 +308,8 @@ void TestErrorsAndStateIsolation() {
   std::unique_ptr<Tokenizer> byte_bpe =
       Tokenizer::FromBlobByteLevelBPE(R"({"[UNK]": 0, "a": 1})", "");
   ExpectEqual(byte_bpe->Encode("a"), std::vector<int32_t>{1}, "default byte BPE encoding");
+  ExpectEqual(byte_bpe->IdToToken(1), std::string("a"), "byte BPE token lookup");
+  ExpectEqual(byte_bpe->Decode({1}), std::string("a"), "byte BPE decoding");
   ExpectEqual(byte_bpe->EncodeBatch(std::vector<std::string_view>{"a", "a"}),
               std::vector<std::vector<int32_t>>{{1}, {1}}, "default byte BPE batch encoding");
   ExpectTokenizerError(
@@ -330,6 +332,8 @@ void TestErrorsAndStateIsolation() {
               std::vector<int32_t>{0, 1}, "borrowed RWKV encoding");
   ExpectEqual(rwkv->EncodeBatch(std::vector<std::string_view>{"ab", "a"}),
               std::vector<std::vector<int32_t>>{{0, 1}, {0}}, "default RWKV batch encoding");
+  ExpectEqual(rwkv->Decode({0, 1}), std::string("ab"), "default RWKV decoding");
+  ExpectEqual(rwkv->Decode({0, 1}, true), std::string("ab"), "RWKV has no special tokens");
   ExpectTokenizerError(
       [&] { static_cast<void>(rwkv->Encode("a", Options(EncodeFlags::kIgnoreSpecialTokens))); },
       TokenizerErrorCode::kUnsupportedOperation, "RWKV rejects ignore-special flag");
@@ -341,29 +345,38 @@ void TestErrorsAndStateIsolation() {
       TokenizerErrorCode::kUnsupportedOperation, "RWKV rejects batch ignore-added flag");
 }
 
-void TestOwnedDecodeLifetime() {
+void TestOwnedTextLifetime() {
   TokenizerHandle handle = nullptr;
   TokenizerErrorMessage error{};
   const std::string_view json(kTokenizerJson);
   ExpectEqual(tokenizers_new_from_str(json.data(), json.size(), &handle, &error),
               TOKENIZERS_STATUS_OK, "create shared handle");
 
-  // A second decode must not replace the first result. Both outlive the model.
+  // Both operations can have multiple outstanding results, even after the model is gone.
   const uint32_t ids[] = {11, 12};
-  TokenizerDecodeResult full{}, plain{};
+  TokenizerTextResult full{}, plain{}, special{}, letter{};
   ExpectEqual(tokenizers_decode_owned(handle, ids, 2, 0, &full, &error), TOKENIZERS_STATUS_OK,
               "decode both added tokens");
+  ExpectEqual(tokenizers_id_to_token_owned(handle, 11, &special, &error), TOKENIZERS_STATUS_OK,
+              "look up a special token");
   ExpectEqual(tokenizers_decode_owned(handle, ids, 2, 1, &plain, &error), TOKENIZERS_STATUS_OK,
               "decode without special tokens");
+  ExpectEqual(tokenizers_id_to_token_owned(handle, 8, &letter, &error), TOKENIZERS_STATUS_OK,
+              "look up an ordinary token");
   tokenizers_free(handle);
+  ExpectEqual(std::string(special.data, special.len), std::string("<special>"), "first lookup");
+  tokenizers_free_text_result(&special);
   ExpectEqual(std::string(full.data, full.len), std::string("<special><added>"), "first result");
-  tokenizers_free_decode_result(&full);
+  tokenizers_free_text_result(&full);
+  ExpectEqual(std::string(letter.data, letter.len), std::string("a"), "second lookup");
+  tokenizers_free_text_result(&letter);
   ExpectEqual(std::string(plain.data, plain.len), std::string("<added>"), "second result");
-  tokenizers_free_decode_result(&plain);
+  tokenizers_free_text_result(&plain);
 }
 
-void TestConcurrentDecode() {
+void TestConcurrentReads() {
   auto tokenizer = Tokenizer::FromBlobJSON(kTokenizerJson);
+  const Tokenizer& shared = *tokenizer;
   std::promise<void> start;
   const auto gate = start.get_future().share();
   std::vector<std::future<void>> workers;
@@ -375,12 +388,18 @@ void TestConcurrentDecode() {
       ids.push_back(11);
       const std::string plain(count, 'a');
       const std::string full = plain + "<special>";
+      const int32_t token_id = i % 2 == 0 ? 8 : 11;
+      const std::string token = i % 2 == 0 ? "a" : "<special>";
       gate.wait();
       for (int round = 0; round < 128; ++round) {
-        ExpectEqual(tokenizer->Decode(ids), full, "concurrent default decode");
-        ExpectEqual(tokenizer->Decode(ids, true), plain, "concurrent skip-special decode");
-        ExpectEqual(tokenizer->Decode({}), std::string(), "concurrent empty decode");
-        ExpectEqual(tokenizer->Encode(full), ids, "encode during concurrent decode");
+        ExpectEqual(shared.IdToToken(token_id), token, "concurrent ID lookup");
+        ExpectEqual(shared.IdToToken(-1), std::string(), "unknown ID");
+        ExpectEqual(shared.TokenToId(token), token_id, "concurrent token lookup");
+        ExpectEqual(shared.GetVocabSize(), size_t{13}, "concurrent vocabulary size");
+        ExpectEqual(shared.Decode(ids), full, "concurrent default decode");
+        ExpectEqual(shared.Decode(ids, true), plain, "concurrent skip-special decode");
+        ExpectEqual(shared.Decode({}), std::string(), "concurrent empty decode");
+        ExpectEqual(shared.Encode(full), ids, "encode during concurrent decode");
       }
     }));
   }
@@ -435,9 +454,9 @@ int main() {
     TestBatchParity();
     TestBorrowedInputsAndExactLengths();
     TestErrorsAndStateIsolation();
-    TestOwnedDecodeLifetime();
+    TestOwnedTextLifetime();
     TestConcurrentPolicies();
-    TestConcurrentDecode();
+    TestConcurrentReads();
   } catch (const std::exception& error) {
     std::cerr << "tokenizers_cpp_tests failed: " << error.what() << std::endl;
     return 1;

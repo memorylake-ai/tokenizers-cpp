@@ -48,7 +48,7 @@ async function testLlamaTokenizer() {
   }
 }
 
-// Without COMPILE_WASM_RUNTIME, this triggers parallel processing, leading to error
+// This tokenizer exercises the Rust backend's single-threaded WebAssembly path.
 async function testBertTokenizer() {
   console.log("Bert Tokenizer");
   const modelBuffer = await (await

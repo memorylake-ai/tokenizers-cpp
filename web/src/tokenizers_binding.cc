@@ -42,7 +42,10 @@ EMSCRIPTEN_BINDINGS(tokenizers) {
                               [](const tokenizers::Tokenizer& tokenizer, const std::string& text) {
                                 return tokenizer.Encode(text);
                               }))
-      .function("Decode", &tokenizers::Tokenizer::Decode)
+      .function("Decode", emscripten::optional_override([](const tokenizers::Tokenizer& tokenizer,
+                                                           const std::vector<int32_t>& ids) {
+                  return tokenizer.Decode(ids);
+                }))
       .function("GetVocabSize", &tokenizers::Tokenizer::GetVocabSize)
       .function("IdToToken", &tokenizers::Tokenizer::IdToToken);
 }

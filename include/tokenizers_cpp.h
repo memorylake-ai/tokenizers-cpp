@@ -56,7 +56,7 @@ enum class TokenizerErrorCode {
 /*!
  * \brief Exception carrying an inspectable tokenizer failure category.
  *
- * Encoding errors originating in Rust are converted to this type after the C ABI returns, so no
+ * Backend errors originating in Rust are converted to this type after the C ABI returns, so no
  * exception or Rust panic unwinds through the language boundary.
  */
 class TokenizerError : public std::runtime_error {
@@ -71,19 +71,15 @@ class TokenizerError : public std::runtime_error {
 };
 
 /*!
- * \brief a universal tokenizer that loads
- *  either HF's tokenizer or sentence piece,
- *  depending on the constructor
+ * \brief A tokenizer that supports concurrent encoding, decoding and vocabulary queries.
+ *
+ * All operations on a constructed tokenizer are read-only and return independent results.
+ * Keep the tokenizer alive until all calls have returned. Factory functions parse their
+ * input blobs synchronously and do not retain the supplied views.
  */
 class Tokenizer {
  public:
-  /*!
-   * \brief Borrowed string inputs only need to remain valid for the duration of the call.
-   *
-   * Factory functions parse their input blobs synchronously and do not retain the supplied views.
-   */
-  /*! \brief virtual destructor */
-  virtual ~Tokenizer() {}
+  virtual ~Tokenizer() = default;
 
   /*!
    * \brief Encode text into ids.
@@ -111,39 +107,28 @@ class Tokenizer {
 
   /*!
    * \brief Decode token ids into text.
-   * Hugging Face tokenizers support concurrent Decode and Encode calls on the same instance.
    * \param ids The token ids.
-   * \returns The decoded text.
+   * \param skip_special_tokens Omit registered special tokens on Hugging Face tokenizers.
+   * \returns The decoded text, independent of later calls.
    */
-  virtual std::string Decode(const std::vector<int32_t>& ids) = 0;
-
-  /*!
-   * \brief Decode token ids with explicit special-token handling.
-   * The same concurrency guarantee applies to this overload.
-   * \param ids The token ids.
-   * \param skip_special_tokens Whether registered special tokens are omitted.
-   * \returns The decoded text.
-   */
-  virtual std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) {
-    (void)skip_special_tokens;
-    return Decode(ids);
-  }
+  virtual std::string Decode(const std::vector<int32_t>& ids,
+                             bool skip_special_tokens = false) const = 0;
 
   /*!
    * \brief Returns the vocabulary size. Special tokens are considered.
    */
-  virtual size_t GetVocabSize() = 0;
+  virtual size_t GetVocabSize() const = 0;
 
   /*!
    * \brief Convert the given id to its corresponding token if it exists. If not, return an
    * empty string.
    */
-  virtual std::string IdToToken(int32_t token_id) = 0;
+  virtual std::string IdToToken(int32_t token_id) const = 0;
 
   /*!
    * \brief Convert the given token to its corresponding id if it exists. If not, return -1.
    */
-  virtual int32_t TokenToId(std::string_view token) = 0;
+  virtual int32_t TokenToId(std::string_view token) const = 0;
 
   //---------------------------------------------------
   // Factory functions from byte-blobs
