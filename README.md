@@ -76,6 +76,16 @@ supported by `FromBlobJSON` tokenizers for both `Encode` and `EncodeBatch`. Othe
 `TokenizerError` with `TokenizerErrorCode::kUnsupportedOperation` when a non-default ignore flag is
 requested.
 
+### Concurrent decoding
+
+Hugging Face tokenizers support concurrent calls to both `Decode` overloads, `Encode` and
+`EncodeBatch` on one instance. Each decode returns its own string. Keep the tokenizer alive
+until all calls return.
+
+C clients can use `tokenizers_decode_owned` and release each result with
+`tokenizers_free_decode_result`. The legacy `tokenizers_decode` / `tokenizers_get_decode_str`
+pair still returns borrowed data and requires serialization through the final copy.
+
 ### Extra Details
 
 Currently, the project generates three static libraries

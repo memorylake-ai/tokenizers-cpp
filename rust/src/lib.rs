@@ -31,6 +31,14 @@ pub struct TokenizerEncodeResult {
 }
 
 #[repr(C)]
+#[derive(Default)]
+pub struct TokenizerDecodeResult {
+    data: *mut u8,
+    len: usize,
+    capacity: usize,
+}
+
+#[repr(C)]
 pub struct TokenizerErrorMessage {
     data: *mut u8,
     len: usize,
@@ -71,6 +79,12 @@ struct EncodeVariants {
 struct TokenizerWrapper {
     tokenizer: Tokenizer,
     encode_variants: Option<EncodeVariants>,
+}
+
+// Only the legacy C functions returning borrowed text need scratch storage. Keep it
+// separate so a shared reference to the tokenizer never covers these mutable fields.
+struct TokenizerHandle {
+    model: TokenizerWrapper,
     decode_str: String,
     id_to_token_result: String,
 }
@@ -79,6 +93,15 @@ pub type Vocab = AHashMap<String, u32>;
 pub type Merges = Vec<(String, String)>;
 
 impl TokenizerWrapper {
+    fn into_handle(self) -> *mut c_void {
+        Box::into_raw(Box::new(TokenizerHandle {
+            model: self,
+            decode_str: String::new(),
+            id_to_token_result: String::new(),
+        }))
+        .cast()
+    }
+
     fn from_str(json: &str) -> Result<TokenizerWrapper, FfiError> {
         let tokenizer = Tokenizer::from_str(json).map_err(|error| {
             FfiError::InvalidArgument(format!("Failed to parse tokenizer JSON: {error}"))
@@ -96,8 +119,6 @@ impl TokenizerWrapper {
                 ignore_special_tokens,
                 ignore_added_tokens,
             }),
-            decode_str: String::new(),
-            id_to_token_result: String::new(),
         })
     }
 
@@ -188,8 +209,6 @@ impl TokenizerWrapper {
         Ok(TokenizerWrapper {
             tokenizer,
             encode_variants: None,
-            decode_str: String::new(),
-            id_to_token_result: String::new(),
         })
     }
 
@@ -252,11 +271,12 @@ impl TokenizerWrapper {
         Ok(results)
     }
 
-    fn decode(&mut self, ids: &[u32], skip_special_tokens: bool) {
-        self.decode_str = self
-            .tokenizer
+    fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, FfiError> {
+        self.tokenizer
             .decode(ids, skip_special_tokens)
-            .unwrap_or_default();
+            .map_err(|error| {
+                FfiError::Internal(format!("Hugging Face tokenizer decode failed: {error}"))
+            })
     }
 }
 
@@ -279,7 +299,7 @@ unsafe fn wrapper_from_handle<'a>(handle: *mut c_void) -> Result<&'a TokenizerWr
             "Tokenizer handle is null".to_string(),
         ));
     }
-    Ok(&*(handle as *const TokenizerWrapper))
+    Ok(&(*handle.cast::<TokenizerHandle>()).model)
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -349,7 +369,7 @@ extern "C" fn tokenizers_new_from_str(
         *out_handle = ptr::null_mut();
         let json = input_str(input_json, len, "Tokenizer JSON")?;
         let wrapper = TokenizerWrapper::from_str(json)?;
-        *out_handle = Box::into_raw(Box::new(wrapper)) as *mut c_void;
+        *out_handle = wrapper.into_handle();
         Ok(())
     })
 }
@@ -376,7 +396,7 @@ extern "C" fn byte_level_bpe_tokenizers_new_from_str(
         let merges = input_str(input_merges, merges_len, "BPE merges")?;
         let added_tokens = input_str(input_added_tokens, added_tokens_len, "BPE added-token map")?;
         let wrapper = TokenizerWrapper::byte_level_bpe_from_str(vocab, merges, added_tokens)?;
-        *out_handle = Box::into_raw(Box::new(wrapper)) as *mut c_void;
+        *out_handle = wrapper.into_handle();
         Ok(())
     })
 }
@@ -505,9 +525,69 @@ extern "C" fn tokenizers_free_error_message(error: *mut TokenizerErrorMessage) {
 }
 
 #[no_mangle]
+extern "C" fn tokenizers_free_decode_result(result: *mut TokenizerDecodeResult) {
+    unsafe {
+        let Some(result) = result.as_mut() else {
+            return;
+        };
+        if !result.data.is_null() {
+            // Reconstruct the allocation transferred by tokenizers_decode_owned exactly once.
+            let bytes = std::mem::take(result);
+            drop(Vec::from_raw_parts(bytes.data, bytes.len, bytes.capacity));
+        }
+    }
+}
+
+unsafe fn input_ids<'a>(ids: *const u32, len: usize) -> Result<&'a [u32], FfiError> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ids.is_null() {
+        return Err(FfiError::InvalidArgument(
+            "Token IDs are null with non-zero length".to_string(),
+        ));
+    }
+    Ok(std::slice::from_raw_parts(ids, len))
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_decode_owned(
+    handle: *mut c_void,
+    ids: *const u32,
+    len: usize,
+    skip_special_tokens: i32,
+    out_result: *mut TokenizerDecodeResult,
+    out_error: *mut TokenizerErrorMessage,
+) -> TokenizerStatus {
+    ffi_call(out_error, || unsafe {
+        if out_result.is_null() {
+            return Err(FfiError::InvalidArgument(
+                "Output decode result is null".to_string(),
+            ));
+        }
+        *out_result = TokenizerDecodeResult::default();
+        let model = wrapper_from_handle(handle)?;
+        let text = model.decode(input_ids(ids, len)?, skip_special_tokens != 0)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        // Transfer the original allocation, including spare capacity. Converting to a
+        // boxed slice can reallocate on the hot path just to shrink the buffer.
+        let mut bytes = std::mem::ManuallyDrop::new(text.into_bytes());
+        *out_result = TokenizerDecodeResult {
+            data: bytes.as_mut_ptr(),
+            len: bytes.len(),
+            capacity: bytes.capacity(),
+        };
+        Ok(())
+    })
+}
+
+#[no_mangle]
 extern "C" fn tokenizers_decode(
-    handle: *mut TokenizerWrapper,
-    input_ids: *const u32,
+    handle: *mut TokenizerHandle,
+    ids: *const u32,
     len: usize,
     skip_special_tokens: i32,
 ) {
@@ -515,20 +595,18 @@ extern "C" fn tokenizers_decode(
         return;
     }
     unsafe {
-        let ids = if len == 0 {
-            &[]
-        } else if input_ids.is_null() {
-            return;
-        } else {
-            std::slice::from_raw_parts(input_ids, len)
-        };
-        (*handle).decode(ids, skip_special_tokens != 0);
+        if let Ok(ids) = input_ids(ids, len) {
+            (*handle).decode_str = (*handle)
+                .model
+                .decode(ids, skip_special_tokens != 0)
+                .unwrap_or_default();
+        }
     }
 }
 
 #[no_mangle]
 extern "C" fn tokenizers_get_decode_str(
-    handle: *mut TokenizerWrapper,
+    handle: *mut TokenizerHandle,
     out_cstr: *mut *mut u8,
     out_len: *mut usize,
 ) {
@@ -543,7 +621,7 @@ extern "C" fn tokenizers_get_decode_str(
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_free(wrapper: *mut TokenizerWrapper) {
+extern "C" fn tokenizers_free(wrapper: *mut TokenizerHandle) {
     if !wrapper.is_null() {
         unsafe {
             drop(Box::from_raw(wrapper));
@@ -552,18 +630,18 @@ extern "C" fn tokenizers_free(wrapper: *mut TokenizerWrapper) {
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_get_vocab_size(handle: *mut TokenizerWrapper, size: *mut usize) {
+extern "C" fn tokenizers_get_vocab_size(handle: *mut TokenizerHandle, size: *mut usize) {
     if handle.is_null() || size.is_null() {
         return;
     }
     unsafe {
-        *size = (*handle).tokenizer.get_vocab_size(true);
+        *size = (*handle).model.tokenizer.get_vocab_size(true);
     }
 }
 
 #[no_mangle]
 extern "C" fn tokenizers_id_to_token(
-    handle: *mut TokenizerWrapper,
+    handle: *mut TokenizerHandle,
     id: u32,
     out_cstr: *mut *mut u8,
     out_len: *mut usize,
@@ -572,7 +650,7 @@ extern "C" fn tokenizers_id_to_token(
         return;
     }
     unsafe {
-        let token = (*handle).tokenizer.id_to_token(id);
+        let token = (*handle).model.tokenizer.id_to_token(id);
         (*handle).id_to_token_result = token.unwrap_or_default();
 
         let id_to_token_result = &mut (*handle).id_to_token_result;
@@ -583,7 +661,7 @@ extern "C" fn tokenizers_id_to_token(
 
 #[no_mangle]
 extern "C" fn tokenizers_token_to_id(
-    handle: *mut TokenizerWrapper,
+    handle: *mut TokenizerHandle,
     token: *const u8,
     len: usize,
     out_id: *mut i32,
@@ -599,7 +677,7 @@ extern "C" fn tokenizers_token_to_id(
                 return;
             }
         };
-        let id = (*handle).tokenizer.token_to_id(token);
+        let id = (*handle).model.tokenizer.token_to_id(token);
         *out_id = id.and_then(|value| i32::try_from(value).ok()).unwrap_or(-1);
     }
 }
@@ -698,7 +776,7 @@ mod tests {
 
     #[test]
     fn encode_flags_select_added_token_policy() {
-        let mut wrapper = TokenizerWrapper::from_str(TEST_TOKENIZER_JSON).unwrap();
+        let wrapper = TokenizerWrapper::from_str(TEST_TOKENIZER_JSON).unwrap();
 
         assert_eq!(wrapper.encode("<special>", false, 0).unwrap(), vec![11]);
         assert_eq!(wrapper.encode("<added>", false, 0).unwrap(), vec![12]);
@@ -727,8 +805,7 @@ mod tests {
             );
             let ordinary_added = wrapper.encode("<added>", false, flags).unwrap();
             assert_eq!(ordinary_added, ORDINARY_ADDED);
-            wrapper.decode(&ordinary_added, false);
-            assert_eq!(wrapper.decode_str, "<added>");
+            assert_eq!(wrapper.decode(&ordinary_added, false).unwrap(), "<added>");
         }
     }
 
@@ -776,6 +853,37 @@ mod tests {
             Err(FfiError::InvalidArgument(_))
         ));
         assert_eq!(wrapper.encode("<special>", false, 0).unwrap(), vec![11]);
+    }
+
+    #[test]
+    fn owned_decode_accepts_empty_inputs_and_reports_invalid_arguments() {
+        let handle = TokenizerWrapper::from_str(TEST_TOKENIZER_JSON)
+            .unwrap()
+            .into_handle();
+        let mut result = TokenizerDecodeResult::default();
+        let mut error = TokenizerErrorMessage {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        assert_eq!(
+            tokenizers_decode_owned(handle, ptr::null(), 0, 0, &mut result, &mut error),
+            TokenizerStatus::Ok
+        );
+        assert!(result.data.is_null());
+        assert_eq!(result.len, 0);
+        tokenizers_free_decode_result(&mut result);
+        assert_eq!(
+            tokenizers_decode_owned(handle, ptr::null(), 1, 0, &mut result, &mut error),
+            TokenizerStatus::InvalidArgument
+        );
+        assert!(result.data.is_null());
+        assert!(error.len > 0);
+        tokenizers_free_error_message(&mut error);
+        assert_eq!(
+            tokenizers_decode_owned(handle, ptr::null(), 0, 0, ptr::null_mut(), ptr::null_mut()),
+            TokenizerStatus::InvalidArgument
+        );
+        tokenizers_free(handle.cast());
     }
 
     #[test]

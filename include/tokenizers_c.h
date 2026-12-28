@@ -39,6 +39,13 @@ typedef struct {
   size_t len;
 } TokenizerEncodeResult;
 
+/*! \brief Rust-owned UTF-8 bytes. Use len for the text and leave capacity unchanged for release. */
+typedef struct {
+  char* data;
+  size_t len;
+  size_t capacity;
+} TokenizerDecodeResult;
+
 /*! \brief Rust-owned error text returned when a failable call does not succeed. */
 typedef struct {
   char* data;
@@ -83,6 +90,24 @@ void tokenizers_free_encode_results(TokenizerEncodeResult* results, size_t num_s
 
 void tokenizers_free_error_message(TokenizerErrorMessage* error);
 
+/*!
+ * \brief Decode into an independent result, safe to call concurrently on a shared handle.
+ *
+ * Each call needs separate output storage. The text remains valid across later calls and even
+ * after the handle is freed. Release it with tokenizers_free_decode_result. An empty result has
+ * null data and zero length. On failure, release out_error with tokenizers_free_error_message.
+ * Keep the handle alive until all calls have returned.
+ */
+TokenizerStatus tokenizers_decode_owned(TokenizerHandle handle, const uint32_t* ids, size_t len,
+                                        int skip_special_tokens, TokenizerDecodeResult* out_result,
+                                        TokenizerErrorMessage* out_error);
+
+void tokenizers_free_decode_result(TokenizerDecodeResult* result);
+
+/*!
+ * \brief Legacy borrowed-result API. Serialize the entire decode/get/copy sequence on the handle.
+ * New callers should use tokenizers_decode_owned instead.
+ */
 void tokenizers_decode(TokenizerHandle handle, const uint32_t* data, size_t len,
                        int skip_special_token);
 

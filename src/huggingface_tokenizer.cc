@@ -21,7 +21,11 @@ class ErrorMessage {
   ErrorMessage(const ErrorMessage&) = delete;
   ErrorMessage& operator=(const ErrorMessage&) = delete;
 
-  ~ErrorMessage() { tokenizers_free_error_message(&message_); }
+  ~ErrorMessage() {
+    if (message_.data != nullptr) {
+      tokenizers_free_error_message(&message_);
+    }
+  }
 
   ::TokenizerErrorMessage* out() { return &message_; }
 
@@ -57,6 +61,28 @@ void CheckStatus(TokenizerStatus status, const ErrorMessage& error) {
     ThrowStatus(status, error);
   }
 }
+
+// Release the Rust string even if constructing the C++ result throws.
+class DecodeResult {
+ public:
+  DecodeResult() = default;
+  DecodeResult(const DecodeResult&) = delete;
+  DecodeResult& operator=(const DecodeResult&) = delete;
+
+  ~DecodeResult() {
+    if (result_.data != nullptr) {
+      tokenizers_free_decode_result(&result_);
+    }
+  }
+
+  TokenizerDecodeResult* out() { return &result_; }
+  std::string str() const {
+    return result_.len == 0 ? std::string{} : std::string(result_.data, result_.len);
+  }
+
+ private:
+  TokenizerDecodeResult result_{};
+};
 
 // Owns every token-id buffer returned for one C ABI call, including partial results if a future
 // backend starts reporting them on failure.
@@ -121,9 +147,8 @@ class HandleOwner {
 /*!
  * \brief C++ owner for one Rust tokenizer handle.
  *
- * JSON-backed instances expose immutable policy-specific encoding views and are safe for
- * concurrent Encode/EncodeBatch calls. Decode and token lookup retain mutable Rust-side scratch
- * strings and are not covered by that concurrency guarantee.
+ * Encode, EncodeBatch and Decode borrow the model immutably and own their results per call.
+ * IdToToken still uses a borrowed scratch string and requires external serialization.
  */
 class HFTokenizer : public Tokenizer {
  public:
@@ -166,12 +191,13 @@ class HFTokenizer : public Tokenizer {
   }
 
   std::string Decode(const std::vector<int32_t>& ids, bool skip_special_tokens) final {
-    tokenizers_decode(handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
-                      static_cast<int>(skip_special_tokens));
-    const char* data;
-    size_t len;
-    tokenizers_get_decode_str(handle_, &data, &len);
-    return std::string(data, len);
+    DecodeResult text;
+    ErrorMessage error;
+    const TokenizerStatus status =
+        tokenizers_decode_owned(handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
+                                static_cast<int>(skip_special_tokens), text.out(), error.out());
+    CheckStatus(status, error);
+    return text.str();
   }
 
   std::string Decode(const std::vector<int32_t>& ids) final { return Decode(ids, false); }
