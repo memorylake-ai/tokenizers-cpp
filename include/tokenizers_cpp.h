@@ -111,13 +111,15 @@ class Tokenizer {
 
   /*!
    * \brief Decode token ids into text.
-   * \param text The token ids.
+   * Hugging Face tokenizers support concurrent Decode and Encode calls on the same instance.
+   * \param ids The token ids.
    * \returns The decoded text.
    */
   virtual std::string Decode(const std::vector<int32_t>& ids) = 0;
 
   /*!
    * \brief Decode token ids with explicit special-token handling.
+   * The same concurrency guarantee applies to this overload.
    * \param ids The token ids.
    * \param skip_special_tokens Whether registered special tokens are omitted.
    * \returns The decoded text.

@@ -1,3 +1,4 @@
+#include <tokenizers_c.h>
 #include <tokenizers_cpp.h>
 
 #include <chrono>
@@ -340,6 +341,55 @@ void TestErrorsAndStateIsolation() {
       TokenizerErrorCode::kUnsupportedOperation, "RWKV rejects batch ignore-added flag");
 }
 
+void TestOwnedDecodeLifetime() {
+  TokenizerHandle handle = nullptr;
+  TokenizerErrorMessage error{};
+  const std::string_view json(kTokenizerJson);
+  ExpectEqual(tokenizers_new_from_str(json.data(), json.size(), &handle, &error),
+              TOKENIZERS_STATUS_OK, "create shared handle");
+
+  // A second decode must not replace the first result. Both outlive the model.
+  const uint32_t ids[] = {11, 12};
+  TokenizerDecodeResult full{}, plain{};
+  ExpectEqual(tokenizers_decode_owned(handle, ids, 2, 0, &full, &error), TOKENIZERS_STATUS_OK,
+              "decode both added tokens");
+  ExpectEqual(tokenizers_decode_owned(handle, ids, 2, 1, &plain, &error), TOKENIZERS_STATUS_OK,
+              "decode without special tokens");
+  tokenizers_free(handle);
+  ExpectEqual(std::string(full.data, full.len), std::string("<special><added>"), "first result");
+  tokenizers_free_decode_result(&full);
+  ExpectEqual(std::string(plain.data, plain.len), std::string("<added>"), "second result");
+  tokenizers_free_decode_result(&plain);
+}
+
+void TestConcurrentDecode() {
+  auto tokenizer = Tokenizer::FromBlobJSON(kTokenizerJson);
+  std::promise<void> start;
+  const auto gate = start.get_future().share();
+  std::vector<std::future<void>> workers;
+  for (size_t i = 0; i < 8; ++i) {
+    workers.push_back(std::async(std::launch::async, [&, i] {
+      // Different lengths and special-token policies must not share output storage.
+      const size_t count = 1 + 31 * i;
+      std::vector<int32_t> ids(count, 8);
+      ids.push_back(11);
+      const std::string plain(count, 'a');
+      const std::string full = plain + "<special>";
+      gate.wait();
+      for (int round = 0; round < 128; ++round) {
+        ExpectEqual(tokenizer->Decode(ids), full, "concurrent default decode");
+        ExpectEqual(tokenizer->Decode(ids, true), plain, "concurrent skip-special decode");
+        ExpectEqual(tokenizer->Decode({}), std::string(), "concurrent empty decode");
+        ExpectEqual(tokenizer->Encode(full), ids, "encode during concurrent decode");
+      }
+    }));
+  }
+  start.set_value();
+  for (auto& worker : workers) {
+    worker.get();
+  }
+}
+
 void TestConcurrentPolicies() {
   std::unique_ptr<Tokenizer> tokenizer = Tokenizer::FromBlobJSON(kTokenizerJson);
   const Tokenizer* shared_tokenizer = tokenizer.get();
@@ -385,7 +435,9 @@ int main() {
     TestBatchParity();
     TestBorrowedInputsAndExactLengths();
     TestErrorsAndStateIsolation();
+    TestOwnedDecodeLifetime();
     TestConcurrentPolicies();
+    TestConcurrentDecode();
   } catch (const std::exception& error) {
     std::cerr << "tokenizers_cpp_tests failed: " << error.what() << std::endl;
     return 1;
