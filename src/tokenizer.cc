@@ -25,6 +25,11 @@ void ValidateEncodeOptions(const EncodeOptions& options, bool supports_encode_fl
 
 }  // namespace
 
+std::unique_ptr<DecodeStream> Tokenizer::CreateDecodeStream(bool) const {
+  throw TokenizerError(TokenizerErrorCode::kUnsupportedOperation,
+                       "Streaming decode is unsupported by this tokenizer backend");
+}
+
 std::vector<int32_t> Tokenizer::Encode(std::string_view text) const {
   return Encode(text, EncodeOptions{});
 }

@@ -88,6 +88,34 @@ C callers use `tokenizers_decode_owned` and `tokenizers_id_to_token_owned` with 
 result with `tokenizers_free_text_result` and each error with `tokenizers_free_error_message`.
 A missing token ID returns an empty result.
 
+### Incremental decoding
+
+Version 0.3 adds a virtual stream factory. Rebuild C++ clients against the matching headers and
+library. Existing batch decoding is unchanged.
+
+```cpp
+auto stream = tokenizer->CreateDecodeStream(/*skip_special_tokens=*/true);
+std::string text = stream->Push(first_ids);
+text += stream->Push(more_ids);
+text += stream->Finish(final_ids);  // Finish() also accepts no IDs.
+```
+
+Each call returns only newly committed text. An empty result is valid. Concatenating the results
+matches a single Decode of all the IDs with the same special-token policy, independent of chunk
+boundaries. Finish flushes a truncated last character and ends the stream. Another call after
+Finish throws a `TokenizerError`. Destroying an unfinished stream discards its pending text.
+
+Each stream is single-consumer and keeps the underlying tokenizer alive. Independent streams may
+run concurrently. The Hugging Face backend supports ByteLevel and the exact sequence
+`Replace("▁", " ") → ByteFallback → Fuse`. ByteLevel holds at most three incomplete UTF-8 bytes.
+ByteFallback holds a trailing byte run until a visible non-byte token or Finish, since an invalid
+suffix changes how Hugging Face decodes the entire run. Unsupported configurations report
+`kUnsupportedOperation` at stream creation.
+
+C callers create a stream with `tokenizers_create_decode_stream`, pass chunks to
+`tokenizers_decode_stream_step_owned` and release it with `tokenizers_free_decode_stream`.
+Release each output with `tokenizers_free_text_result`, independently of the stream.
+
 ### Extra Details
 
 Currently, the project generates three static libraries

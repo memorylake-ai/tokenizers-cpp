@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19...3.30)
-project(tokenizers_cpp VERSION 0.2.0 LANGUAGES C CXX)
+project(tokenizers_cpp VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -167,6 +167,7 @@ add_custom_command(
   ${TOKENIZERS_CPP_CARGO_SOURCE_PATH}/Cargo.toml
   ${TOKENIZERS_CPP_CARGO_SOURCE_PATH}/Cargo.lock
   ${TOKENIZERS_CPP_CARGO_SOURCE_PATH}/src/lib.rs
+  ${TOKENIZERS_CPP_CARGO_SOURCE_PATH}/src/decode_stream.rs
   COMMAND
   ${CMAKE_COMMAND} -E env
   CARGO_TARGET_DIR=${TOKENIZERS_CPP_CARGO_TARGET_DIR}

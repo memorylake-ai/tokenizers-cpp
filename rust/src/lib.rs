@@ -1,11 +1,15 @@
 // A C wrapper around the Hugging Face tokenizers library.
+mod decode_stream;
+
 use ahash::AHashMap;
+use decode_stream::{DecodeStream, StreamKind};
 use serde_json::Value;
 use std::any::Any;
 use std::convert::TryFrom;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::str::FromStr;
+use std::sync::Arc;
 use tokenizers::models::bpe::BPE;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::tokenizer::{AddedVocabulary, Tokenizer};
@@ -76,7 +80,8 @@ struct EncodeVariants {
 }
 
 struct TokenizerWrapper {
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
+    stream_kind: StreamKind,
     encode_variants: Option<EncodeVariants>,
 }
 
@@ -108,7 +113,8 @@ impl TokenizerWrapper {
         ignore_added_tokens.with_added_vocabulary(AddedVocabulary::new());
 
         Ok(TokenizerWrapper {
-            tokenizer,
+            stream_kind: StreamKind::detect(&tokenizer),
+            tokenizer: Arc::new(tokenizer),
             encode_variants: Some(EncodeVariants {
                 ignore_special_tokens,
                 ignore_added_tokens,
@@ -201,7 +207,8 @@ impl TokenizerWrapper {
         // This legacy factory inserts its added-token map directly into the BPE model vocabulary,
         // so it cannot distinguish ordinary model tokens from added tokens at encode time.
         Ok(TokenizerWrapper {
-            tokenizer,
+            stream_kind: StreamKind::detect(&tokenizer),
+            tokenizer: Arc::new(tokenizer),
             encode_variants: None,
         })
     }
@@ -266,12 +273,18 @@ impl TokenizerWrapper {
     }
 
     fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, FfiError> {
-        self.tokenizer
-            .decode(ids, skip_special_tokens)
-            .map_err(|error| {
-                FfiError::Internal(format!("Hugging Face tokenizer decode failed: {error}"))
-            })
+        decode_ids(&self.tokenizer, ids, skip_special_tokens)
     }
+}
+
+fn decode_ids(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    skip_special_tokens: bool,
+) -> Result<String, FfiError> {
+    tokenizer.decode(ids, skip_special_tokens).map_err(|error| {
+        FfiError::Internal(format!("Hugging Face tokenizer decode failed: {error}"))
+    })
 }
 
 unsafe fn input_str<'a>(data: *const u8, len: usize, name: &str) -> Result<&'a str, FfiError> {
@@ -546,10 +559,9 @@ unsafe fn input_ids<'a>(ids: *const u32, len: usize) -> Result<&'a [u32], FfiErr
 // Decode and ID lookup transfer the same allocation, including spare capacity. Converting to a
 // boxed slice can reallocate on the hot path just to shrink the buffer.
 fn ffi_text_result(
-    handle: TokenizerHandle,
     out_result: *mut TokenizerTextResult,
     out_error: *mut TokenizerErrorMessage,
-    action: impl FnOnce(&TokenizerWrapper) -> Result<String, FfiError>,
+    action: impl FnOnce() -> Result<String, FfiError>,
 ) -> TokenizerStatus {
     ffi_call(out_error, || unsafe {
         if out_result.is_null() {
@@ -558,7 +570,7 @@ fn ffi_text_result(
             ));
         }
         *out_result = TokenizerTextResult::default();
-        let text = action(wrapper_from_handle(handle)?)?;
+        let text = action()?;
         if text.is_empty() {
             return Ok(());
         }
@@ -582,9 +594,61 @@ extern "C" fn tokenizers_decode_owned(
     out_result: *mut TokenizerTextResult,
     out_error: *mut TokenizerErrorMessage,
 ) -> TokenizerStatus {
-    ffi_text_result(handle, out_result, out_error, |model| {
+    ffi_text_result(out_result, out_error, || {
+        let model = unsafe { wrapper_from_handle(handle)? };
         model.decode(unsafe { input_ids(ids, len)? }, skip_special_tokens != 0)
     })
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_create_decode_stream(
+    handle: TokenizerHandle,
+    skip_special_tokens: i32,
+    out_stream: *mut *mut DecodeStream,
+    out_error: *mut TokenizerErrorMessage,
+) -> TokenizerStatus {
+    ffi_call(out_error, || unsafe {
+        if out_stream.is_null() {
+            return Err(FfiError::InvalidArgument(
+                "Output decode stream is null".into(),
+            ));
+        }
+        *out_stream = ptr::null_mut();
+        let model = wrapper_from_handle(handle)?;
+        let stream = DecodeStream::new(
+            Arc::clone(&model.tokenizer),
+            model.stream_kind,
+            skip_special_tokens != 0,
+        )?;
+        *out_stream = Box::into_raw(Box::new(stream));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_decode_stream_step_owned(
+    stream: *mut DecodeStream,
+    ids: *const u32,
+    len: usize,
+    is_final: i32,
+    out_result: *mut TokenizerTextResult,
+    out_error: *mut TokenizerErrorMessage,
+) -> TokenizerStatus {
+    ffi_text_result(out_result, out_error, || unsafe {
+        // A stream has one owner and may be stepped by only one caller at once.
+        let decoder = stream
+            .as_mut()
+            .ok_or_else(|| FfiError::InvalidArgument("Decode stream is null".into()))?;
+        decoder.step(input_ids(ids, len)?, is_final != 0)
+    })
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_free_decode_stream(stream: *mut DecodeStream) {
+    if !stream.is_null() {
+        // The caller transfers its idle stream back exactly once.
+        unsafe { drop(Box::from_raw(stream)) };
+    }
 }
 
 #[no_mangle]
@@ -594,7 +658,8 @@ extern "C" fn tokenizers_id_to_token_owned(
     out_result: *mut TokenizerTextResult,
     out_error: *mut TokenizerErrorMessage,
 ) -> TokenizerStatus {
-    ffi_text_result(handle, out_result, out_error, |model| {
+    ffi_text_result(out_result, out_error, || {
+        let model = unsafe { wrapper_from_handle(handle)? };
         // An absent token ID maps to an empty string by the C++ lookup contract.
         Ok(model.tokenizer.id_to_token(id).unwrap_or_default())
     })
@@ -616,7 +681,7 @@ extern "C" fn tokenizers_get_vocab_size(handle: TokenizerHandle, size: *mut usiz
         return;
     }
     unsafe {
-        *size = (*handle).tokenizer.get_vocab_size(true);
+        *size = (&*handle).tokenizer.get_vocab_size(true);
     }
 }
 
@@ -638,7 +703,7 @@ extern "C" fn tokenizers_token_to_id(
                 return;
             }
         };
-        let id = (*handle).tokenizer.token_to_id(token);
+        let id = (&*handle).tokenizer.token_to_id(token);
         *out_id = id.and_then(|value| i32::try_from(value).ok()).unwrap_or(-1);
     }
 }
