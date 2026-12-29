@@ -71,6 +71,29 @@ class TokenizerError : public std::runtime_error {
 };
 
 /*!
+ * \brief One independently owned, single-consumer decoding session.
+ *
+ * Concatenating all Push results and the final Finish result equals decoding
+ * the concatenated IDs in one call. A chunk can yield no text. The tokenizer
+ * may be destroyed before its streams. Destroy an unfinished stream to abandon it.
+ */
+class DecodeStream {
+ public:
+  virtual ~DecodeStream() = default;
+  DecodeStream(const DecodeStream&) = delete;
+  DecodeStream& operator=(const DecodeStream&) = delete;
+
+  /*! \brief Return only the new text that later input cannot change. */
+  virtual std::string Push(const std::vector<int32_t>& ids) = 0;
+
+  /*! \brief Consume optional final IDs and flush the tail. Further calls are invalid. */
+  virtual std::string Finish(const std::vector<int32_t>& last_ids = {}) = 0;
+
+ protected:
+  DecodeStream() = default;
+};
+
+/*!
  * \brief A tokenizer that supports concurrent encoding, decoding and vocabulary queries.
  *
  * All operations on a constructed tokenizer are read-only and return independent results.
@@ -113,6 +136,13 @@ class Tokenizer {
    */
   virtual std::string Decode(const std::vector<int32_t>& ids,
                              bool skip_special_tokens = false) const = 0;
+
+  /*!
+   * \brief Start an independent stream with a fixed special-token policy.
+   * \throws TokenizerError with kUnsupportedOperation if this backend or
+   * decoder cannot safely commit incremental text. Decode remains available.
+   */
+  virtual std::unique_ptr<DecodeStream> CreateDecodeStream(bool skip_special_tokens = false) const;
 
   /*!
    * \brief Returns the vocabulary size. Special tokens are considered.

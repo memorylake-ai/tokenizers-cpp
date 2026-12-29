@@ -175,6 +175,176 @@ class RwkvModelFile {
   std::filesystem::path path_;
 };
 
+// Synthetic vocabularies keep the public API regression tests independent of
+// checkpoint downloads. Compare every possible split, including empty chunks.
+using Ids = std::vector<int32_t>;
+
+void CheckSplits(const Tokenizer& tokenizer, const Ids& ids, bool skip) {
+  for (size_t end = 0; end <= ids.size(); ++end) {
+    const auto last = ids.begin() + end;
+    const auto expected = tokenizer.Decode(Ids(ids.begin(), last), skip);
+    for (size_t first = 0; first <= end; ++first) {
+      for (size_t second = first; second <= end; ++second) {
+        auto stream = tokenizer.CreateDecodeStream(skip);
+        std::string text = stream->Push(Ids(ids.begin(), ids.begin() + first));
+        ExpectEqual(expected.compare(0, text.size(), text), 0, "first chunk is stable");
+        text += stream->Push(Ids(ids.begin() + first, ids.begin() + second));
+        ExpectEqual(expected.compare(0, text.size(), text), 0, "second chunk is stable");
+        text += stream->Finish(Ids(ids.begin() + second, last));
+        ExpectEqual(text, expected, "any chunking matches whole-sequence decode");
+      }
+    }
+  }
+}
+
+constexpr const char* kBytesJson = R"json({
+  "model":{"type":"BPE","merges":[],"vocab":{
+    "A":0,"B":1,"ðŁĴ":2,"»":3,"ï¿½":4,"ÿ":5,"ĠðŁĴ":6,"Ā":7,
+    "<0x41>":8,"ð":9,"Ł":10,"Ĵ":11,"ï":12,"¿":13,"½":14
+  }},
+  "added_tokens":[
+    {"id":15,"content":"<s>","single_word":false,"lstrip":false,"rstrip":false,
+     "normalized":false,"special":true},
+    {"id":16,"content":"Ġ💻","single_word":false,"lstrip":false,"rstrip":false,
+     "normalized":false,"special":false}
+  ],
+  "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}
+})json";
+
+void TestByteLevelStream() {
+  const auto tokenizer = Tokenizer::FromBlobJSON(kBytesJson);
+  auto stream = tokenizer->CreateDecodeStream(true);
+  ExpectEqual(stream->Push({}), std::string(), "empty push");
+  ExpectEqual(stream->Push({4}), std::string("�"), "literal U+FFFD is already complete");
+  ExpectEqual(stream->Push({12, 13}), std::string(), "partial EF BF waits");
+  ExpectEqual(stream->Push({14}), std::string("�"), "split literal U+FFFD");
+  ExpectEqual(stream->Push({5, 3}), std::string("��"), "FF and a stray continuation are invalid");
+  ExpectEqual(stream->Push({6}), std::string(" "), "space before an unfinished character");
+  ExpectEqual(stream->Push({15}), std::string(), "a skipped token cannot break a character");
+  ExpectEqual(stream->Push({3, 1}), std::string("💻B"), "continuation and ordinary text");
+  ExpectEqual(stream->Push({7}), std::string(1, '\0'), "embedded NUL");
+  ExpectEqual(stream->Push({8}), std::string("<0x41>"), "hex spelling is ordinary ByteLevel text");
+  ExpectEqual(stream->Push({0, 16}), std::string("AĠ💻"),
+              "literal bytes of the entire added token");
+  ExpectEqual(stream->Push({2}), std::string(), "F0 9F 92 waits");
+  ExpectEqual(stream->Finish(), std::string("�"), "incomplete UTF-8 flushes once");
+  ExpectTokenizerError([&] { stream->Push({1}); }, TokenizerErrorCode::kInvalidArgument,
+                       "push after finish");
+  ExpectTokenizerError([&] { stream->Finish(); }, TokenizerErrorCode::kInvalidArgument,
+                       "finish twice");
+  for (bool skip : {false, true}) {
+    CheckSplits(*tokenizer, {4, 9, 10, 15, 11, 3, 7, 2, -1, 3, 5, 0, 12, 13, 14}, skip);
+  }
+
+  auto byte_bpe = Tokenizer::FromBlobByteLevelBPE(R"({"ðŁĴ":0,"»":1})", "");
+  auto detached = byte_bpe->CreateDecodeStream();
+  ExpectEqual(detached->Push({0}), std::string(), "legacy BPE waits for the last byte");
+  byte_bpe.reset();
+  ExpectEqual(detached->Finish({1}), std::string("💻"), "stream owns its tokenizer");
+}
+
+constexpr const char* kFallbackJson = R"json({
+  "model":{"type":"BPE","byte_fallback":true,"merges":[],"vocab":{
+    "A":0,"B":1,"▁":2,"_":3,"▁B":4,"<0xF0>":5,"<0x9F>":6,"<0x92>":7,"<0xBB>":8,
+    "<0x41>":9,"<0xFF>":10,"<0xE2>":11,"<0x96>":12,"<0x81>":13,"�":14,"<0xbb>":15
+  }},
+  "added_tokens":[{"id":16,"content":"<s>","single_word":false,"lstrip":false,
+    "rstrip":false,"normalized":false,"special":true}],
+  "decoder":{"type":"Sequence","decoders":[
+    {"type":"Replace","pattern":{"String":"▁"},"content":" "},
+    {"type":"ByteFallback"},{"type":"Fuse"}
+  ]}
+})json";
+
+void TestByteFallbackStream() {
+  const auto tokenizer = Tokenizer::FromBlobJSON(kFallbackJson);
+  auto stream = tokenizer->CreateDecodeStream(true);
+  ExpectEqual(stream->Push({0, 2, 3, 4, 14}), std::string("A _ B�"), "marker vs underscore");
+  ExpectEqual(stream->Push({0, 5, 6}), std::string("A"), "emit up to byte run");
+  ExpectEqual(stream->Push({7, 8}), std::string(), "a complete scalar can still be revised");
+  ExpectEqual(stream->Push({16, 5}), std::string(), "skipped special keeps the run open");
+  ExpectEqual(stream->Push({1, 11, 12, 13}), std::string("�����B"), "whole invalid run");
+  ExpectEqual(stream->Finish(), std::string("▁"), "Replace runs before ByteFallback");
+  auto keep = tokenizer->CreateDecodeStream(false);
+  ExpectEqual(keep->Push({5, 6, 7, 8, 16, 5}), std::string("💻<s>"), "visible boundary");
+  ExpectEqual(keep->Finish(), std::string("�"), "end with a truncated scalar");
+  auto ascii = tokenizer->CreateDecodeStream();
+  ExpectEqual(ascii->Push({0, 9}), std::string("A"), "ordinary A vs <0x41>");
+  ExpectEqual(ascii->Finish({5}), std::string("��"), "an invalid run includes its ASCII byte");
+  for (bool skip : {false, true}) {
+    CheckSplits(*tokenizer, {0, 5, 6, 7, 8, 16, 5, 6, 7, 15, 4, 11, 12, 13, 10}, skip);
+  }
+}
+
+void TestUnsupportedStreamsKeepBatchDecode() {
+  // These real decoder shapes change their output at the beginning of a string.
+  const auto check = [](const std::string& decoder, const Ids& ids, const std::string& expected) {
+    const auto tokenizer = Tokenizer::FromBlobJSON(
+        R"({"model":{"type":"BPE","merges":[],"vocab":{"▁Hello":0,"▁world":1,"▁again":2,"walk":3,"##ing":4}},"decoder":)" +
+        decoder + "}");
+    ExpectEqual(tokenizer->Decode(ids), expected, "context-sensitive full decode");
+    ExpectTokenizerError([&] { tokenizer->CreateDecodeStream(); },
+                         TokenizerErrorCode::kUnsupportedOperation, "unsupported decoder");
+    ExpectEqual(tokenizer->Decode(ids), expected, "decode after unsupported stream");
+  };
+  check(R"({"type":"WordPiece","prefix":"##","cleanup":true})", {3, 4}, "walking");
+  check(R"({"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true})",
+        {0, 1, 2}, "Hello world again");
+  check(R"({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},
+      {"type":"ByteFallback"},{"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]})",
+        {0, 1, 2}, "Hello world again");
+  check(R"({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":"_"},
+      {"type":"ByteFallback"},{"type":"Fuse"}]})",
+        {0, 1}, "_Hello_world");
+}
+
+void TestConcurrentStreams() {
+  const auto tokenizer = Tokenizer::FromBlobJSON(kFallbackJson);
+  std::vector<std::future<void>> futures;
+  for (int i = 0; i < 8; ++i) {
+    futures.emplace_back(std::async(std::launch::async, [&, skip = i % 2 == 0] {
+      for (int j = 0; j < 64; ++j) {
+        auto stream = tokenizer->CreateDecodeStream(skip);
+        std::string text = stream->Push({5, 6, 7, 8});
+        text += stream->Finish({16, 5});
+        ExpectEqual(text, tokenizer->Decode({5, 6, 7, 8, 16, 5}, skip), "concurrent stream");
+      }
+    }));
+  }
+  for (auto& future : futures) future.get();
+}
+
+void TestDecodeStreamCAbi() {
+  TokenizerHandle tokenizer = nullptr;
+  TokenizerErrorMessage error{};
+  TokenizerDecodeStreamHandle stream = nullptr;
+  TokenizerTextResult text{};
+  ExpectEqual(tokenizers_create_decode_stream(nullptr, 0, &stream, &error),
+              TOKENIZERS_STATUS_INVALID_ARGUMENT, "null tokenizer");
+  tokenizers_free_error_message(&error);
+  ExpectEqual(
+      tokenizers_new_from_str(kBytesJson, std::string_view(kBytesJson).size(), &tokenizer, &error),
+      TOKENIZERS_STATUS_OK, "create C tokenizer");
+  ExpectEqual(tokenizers_create_decode_stream(tokenizer, 0, &stream, &error), TOKENIZERS_STATUS_OK,
+              "create C stream");
+  tokenizers_free(tokenizer);
+  ExpectEqual(tokenizers_decode_stream_step_owned(stream, nullptr, 1, 0, &text, &error),
+              TOKENIZERS_STATUS_INVALID_ARGUMENT, "null non-empty input");
+  tokenizers_free_error_message(&error);
+  const uint32_t ids[] = {0, 7, 2};
+  ExpectEqual(tokenizers_decode_stream_step_owned(stream, ids, 3, 0, &text, &error),
+              TOKENIZERS_STATUS_OK, "push C stream");
+  TokenizerTextResult tail{};
+  ExpectEqual(tokenizers_decode_stream_step_owned(stream, nullptr, 0, 1, &tail, &error),
+              TOKENIZERS_STATUS_OK, "finish C stream");
+  tokenizers_free_decode_stream(stream);
+  ExpectEqual(std::string(text.data, text.len), std::string("A\0", 2), "independent C output");
+  ExpectEqual(std::string(tail.data, tail.len), std::string("�"), "independent C tail");
+  tokenizers_free_text_result(&text);
+  tokenizers_free_text_result(&tail);
+  tokenizers_free_decode_stream(nullptr);
+}
+
 void TestFlagSemantics() {
   std::unique_ptr<Tokenizer> tokenizer = Tokenizer::FromBlobJSON(kTokenizerJson);
 
@@ -327,6 +497,8 @@ void TestErrorsAndStateIsolation() {
   const std::string padded_path = "x" + rwkv_path + "y";
   std::unique_ptr<Tokenizer> rwkv = Tokenizer::FromBlobRWKVWorld(
       std::string_view(padded_path.data() + 1, padded_path.size() - 2));
+  ExpectTokenizerError([&] { rwkv->CreateDecodeStream(); },
+                       TokenizerErrorCode::kUnsupportedOperation, "RWKV stream");
   const std::string padded_rwkv_text = "xaby";
   ExpectEqual(rwkv->Encode(std::string_view(padded_rwkv_text.data() + 1, 2)),
               std::vector<int32_t>{0, 1}, "borrowed RWKV encoding");
@@ -450,6 +622,11 @@ void TestConcurrentPolicies() {
 
 int main() {
   try {
+    TestByteLevelStream();
+    TestByteFallbackStream();
+    TestUnsupportedStreamsKeepBatchDecode();
+    TestConcurrentStreams();
+    TestDecodeStreamCAbi();
     TestFlagSemantics();
     TestBatchParity();
     TestBorrowedInputsAndExactLengths();

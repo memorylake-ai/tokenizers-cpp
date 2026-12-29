@@ -84,6 +84,41 @@ class TextResult {
   TokenizerTextResult result_{};
 };
 
+// Each session owns only its mutable stream handle. Rust shares the immutable
+// tokenizer across streams and does not borrow any C++ object.
+class HFDecodeStream final : public DecodeStream {
+ public:
+  HFDecodeStream(TokenizerHandle tokenizer, bool skip_special_tokens) {
+    ErrorMessage error;
+    const auto status = tokenizers_create_decode_stream(
+        tokenizer, static_cast<int>(skip_special_tokens), &handle_, error.out());
+    CheckStatus(status, error);
+  }
+
+  ~HFDecodeStream() override { tokenizers_free_decode_stream(handle_); }
+
+  std::string Push(const std::vector<int32_t>& ids) override {
+    return Step(ids, /*is_final=*/false);
+  }
+
+  std::string Finish(const std::vector<int32_t>& last_ids) override {
+    return Step(last_ids, /*is_final=*/true);
+  }
+
+ private:
+  std::string Step(const std::vector<int32_t>& ids, bool is_final) {
+    TextResult text;
+    ErrorMessage error;
+    const auto status = tokenizers_decode_stream_step_owned(
+        handle_, reinterpret_cast<const uint32_t*>(ids.data()), ids.size(),
+        static_cast<int>(is_final), text.out(), error.out());
+    CheckStatus(status, error);
+    return text.str();
+  }
+
+  TokenizerDecodeStreamHandle handle_{nullptr};
+};
+
 // Owns every token-id buffer returned for one C ABI call, including partial results if a future
 // backend starts reporting them on failure.
 class EncodeResults {
@@ -185,6 +220,10 @@ class HFTokenizer : public Tokenizer {
                                 static_cast<int>(skip_special_tokens), text.out(), error.out());
     CheckStatus(status, error);
     return text.str();
+  }
+
+  std::unique_ptr<DecodeStream> CreateDecodeStream(bool skip_special_tokens) const final {
+    return std::make_unique<HFDecodeStream>(handle_, skip_special_tokens);
   }
 
   size_t GetVocabSize() const final {

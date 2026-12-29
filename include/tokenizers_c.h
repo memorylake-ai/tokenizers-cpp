@@ -106,6 +106,28 @@ TokenizerStatus tokenizers_decode_owned(TokenizerHandle handle, const uint32_t* 
                                         int skip_special_tokens, TokenizerTextResult* out_result,
                                         TokenizerErrorMessage* out_error);
 
+/*! \brief Owned mutable stream. Do not use one handle from concurrent calls. */
+typedef struct TokenizerDecodeStream* TokenizerDecodeStreamHandle;
+
+/*! \brief A successful stream keeps the shared tokenizer alive until freed. */
+TokenizerStatus tokenizers_create_decode_stream(TokenizerHandle handle, int skip_special_tokens,
+                                                TokenizerDecodeStreamHandle* out_stream,
+                                                TokenizerErrorMessage* out_error);
+
+/*!
+ * \brief Consume a chunk, flushing all remaining text when is_final is nonzero.
+ *
+ * A null ids pointer is allowed only when len is zero. Release each independent
+ * result with tokenizers_free_text_result. Once finalized, further steps fail.
+ */
+TokenizerStatus tokenizers_decode_stream_step_owned(TokenizerDecodeStreamHandle stream,
+                                                    const uint32_t* ids, size_t len, int is_final,
+                                                    TokenizerTextResult* out_result,
+                                                    TokenizerErrorMessage* out_error);
+
+/*! \brief Release an idle stream, discarding any pending output. Accepts null. */
+void tokenizers_free_decode_stream(TokenizerDecodeStreamHandle stream);
+
 /*! \brief Look up a token's literal text. An unknown ID succeeds with an empty result. */
 TokenizerStatus tokenizers_id_to_token_owned(TokenizerHandle handle, uint32_t id,
                                              TokenizerTextResult* out_result,
